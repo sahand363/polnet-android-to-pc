@@ -21,6 +21,11 @@ use crate::{PHONE_PORT, UDPGW_PORT};
 pub struct Lost {
     pub reason: String,
     pub reset_adb: bool,
+    /// Tear the tunnel down and build a new one. When false the tunnel (and
+    /// its routes) stays up while adb / the phone are fixed: traffic waits in
+    /// the tunnel instead of leaking out of Wi-Fi/Ethernet (a kill switch),
+    /// and it resumes by itself once the phone answers again.
+    pub rebuild_tunnel: bool,
 }
 
 static IP_LOOKUP_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -114,6 +119,7 @@ impl Controller {
             let mut attempt: u32 = 0;
             loop {
                 let mut reset_adb = false;
+                let mut rebuild_tunnel = false;
                 let reason = match connect_flow(&state, &tunnel) {
                     Ok(serial) => {
                         if !alive(&generation) {
@@ -126,6 +132,7 @@ impl Controller {
                         match watchdog(&serial, &state, &tunnel, &generation, gen) {
                             Some(lost) => {
                                 reset_adb = lost.reset_adb;
+                                rebuild_tunnel = lost.rebuild_tunnel;
                                 lost.reason
                             }
                             None => return, // user disconnected or reconnected
@@ -134,8 +141,12 @@ impl Controller {
                     Err(e) => e,
                 };
                 plog::line(format!("Connection lost / failed: {reason}"));
-                if let Some(mut t) = tunnel.lock().unwrap().take() {
-                    t.stop();
+                if rebuild_tunnel {
+                    if let Some(mut t) = tunnel.lock().unwrap().take() {
+                        t.stop();
+                    }
+                } else if tunnel.lock().unwrap().is_some() {
+                    plog::line("Tunnel: kept up while the phone link is fixed (nothing leaks meanwhile)");
                 }
                 let sn = state.lock().unwrap().serial.clone();
                 adb::remove_forward(sn.as_deref(), PHONE_PORT);
@@ -179,6 +190,7 @@ impl Controller {
             if let Some(mut t) = tunnel.lock().unwrap().take() {
                 t.stop();
             }
+            crate::tunnel::dns_guard_off();
             let sn = state.lock().unwrap().serial.clone();
             adb::remove_forward(sn.as_deref(), PHONE_PORT);
             let mut s = state.lock().unwrap();
@@ -226,6 +238,7 @@ impl Controller {
         if let Some(mut t) = self.tunnel.lock().unwrap().take() {
             t.stop();
         }
+        crate::tunnel::dns_guard_off();
         let sn = self.state.lock().unwrap().serial.clone();
         adb::remove_forward(sn.as_deref(), PHONE_PORT);
     }
@@ -294,9 +307,29 @@ fn connect_flow(state: &Arc<Mutex<State>>, tunnel: &Arc<Mutex<Option<Tunnel>>>) 
         }
     }
 
-    set(state, Phase::Working("Bringing up the connection…".into()));
-    let t = Tunnel::start(PHONE_PORT, UDPGW_PORT)?;
-    *tunnel.lock().unwrap() = Some(t);
+    // A tunnel kept up through a phone-side reconnect is reused; one whose
+    // tun2proxy has exited is replaced.
+    let reuse = {
+        let mut g = tunnel.lock().unwrap();
+        match g.as_ref() {
+            Some(t) if t.exited().is_none() => true,
+            Some(_) => {
+                if let Some(mut t) = g.take() {
+                    t.stop();
+                }
+                false
+            }
+            None => false,
+        }
+    };
+    if reuse {
+        plog::line("Tunnel: reusing the tunnel that stayed up");
+    } else {
+        set(state, Phase::Working("Bringing up the connection…".into()));
+        let t = Tunnel::start(PHONE_PORT, UDPGW_PORT)?;
+        *tunnel.lock().unwrap() = Some(t);
+    }
+    crate::tunnel::dns_guard_on();
     Ok(serial)
 }
 
@@ -326,7 +359,9 @@ fn watchdog(
     let dropped_seen = plog::SESSIONS_DROPPED.load(Ordering::Relaxed);
     let mut last_tx = TX.load(Ordering::Relaxed);
     let mut last_rx = RX.load(Ordering::Relaxed);
-    let lost = |reason: &str, reset_adb: bool| Some(Lost { reason: reason.to_string(), reset_adb });
+    let lost = |reason: &str, reset_adb: bool, rebuild_tunnel: bool| {
+        Some(Lost { reason: reason.to_string(), reset_adb, rebuild_tunnel })
+    };
     loop {
         std::thread::sleep(Duration::from_secs(2));
         tick += 1;
@@ -335,7 +370,7 @@ fn watchdog(
         }
         let exited = tunnel.lock().unwrap().as_ref().and_then(|t| t.exited());
         if let Some(reason) = exited {
-            return lost(&format!("Connection stopped: {reason}"), false);
+            return lost(&format!("Connection stopped: {reason}"), false, true);
         }
 
         let dropped = plog::SESSIONS_DROPPED.load(Ordering::Relaxed);
@@ -345,11 +380,11 @@ fn watchdog(
                 plog::SESSIONS.load(Ordering::Relaxed),
                 plog::SESSIONS_TOTAL.load(Ordering::Relaxed)
             ));
-            return lost("Too many stuck connections. Reconnecting.", true);
+            return lost("Too many stuck connections. Reconnecting.", true, true);
         }
 
         if !adb::is_present(serial) {
-            return lost("Phone disconnected.", false);
+            return lost("Phone disconnected.", false, false);
         }
 
         if !phone_proxy_ok() {
@@ -364,7 +399,7 @@ fn watchdog(
                 let _ = adb::start_app(serial);
             }
             if misses >= 8 {
-                return lost("The phone app stopped and could not be restarted.", true);
+                return lost("The phone app stopped and could not be restarted.", true, false);
             }
             continue;
         }
@@ -422,7 +457,7 @@ fn watchdog(
                         set(state, Phase::Retrying("The phone has internet, but it isn't reaching this PC. Checking…".into()));
                     }
                     if tunnel_fails >= 3 {
-                        return lost("The PC side of the connection stopped working. Rebuilding it.", false);
+                        return lost("The PC side of the connection stopped working. Rebuilding it.", false, true);
                     }
                 }
                 (false, false) if phone.as_ref().err().map(|e| e.phone_offline).unwrap_or(false) => {
@@ -456,7 +491,7 @@ fn watchdog(
                     if phone_fails >= 5 {
                         // Same as the manual fix: drop everything, restart adb, connect again.
                         adb::wake(serial);
-                        return lost("No internet through the phone. Reconnecting.", true);
+                        return lost("No internet through the phone. Reconnecting.", true, false);
                     }
                 }
             }

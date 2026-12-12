@@ -129,6 +129,20 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
                 return
             }
 
+            // Over LAN mode (hotspot / Wi-Fi clients), never let a client reach
+            // services on the phone itself (127.0.0.1, adb, other apps' ports).
+            if (!client.inetAddress.isLoopbackAddress && isPhoneItself(host)) {
+                L.w("LAN client ${client.inetAddress.hostAddress} tried to reach $host:$port on the phone, refused")
+                reply(out, 2); return
+            }
+
+            // DNS from the PC: answer it with the phone's own resolver.
+            if (port == 53 && PhoneDns.available()) {
+                reply(out, 0)
+                PhoneDns.serveTcp(inp, out)
+                return
+            }
+
             val r = Socket()
             remote = r
             try {
@@ -210,6 +224,12 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
             }
         }
 
+        if (!client.inetAddress.isLoopbackAddress && isPhoneItself(host)) {
+            L.w("LAN client ${client.inetAddress.hostAddress} tried to reach $host:$port on the phone, refused")
+            httpError(out, 403, "Forbidden")
+            return null
+        }
+
         val r = Socket()
         try {
             r.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
@@ -247,6 +267,12 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
     private fun httpError(out: OutputStream, code: Int, msg: String) {
         out.write("HTTP/1.1 $code $msg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
         out.flush()
+    }
+
+    private fun isPhoneItself(host: String): Boolean {
+        val h = host.lowercase().trim('[', ']')
+        return h == "localhost" || h.endsWith(".localhost") || h.startsWith("127.") ||
+            h == "0.0.0.0" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::"
     }
 
     private fun reply(out: OutputStream, code: Int) {

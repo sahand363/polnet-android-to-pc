@@ -31,6 +31,16 @@ fn main() -> eframe::Result<()> {
     // Leftovers from a run that was killed (End task / crash) would otherwise
     // keep sending all traffic into a dead adapter.
     tunnel::remove_routes();
+    tunnel::dns_guard_cleanup_leftover();
+    // If PolNet crashes, don't leave the PC routed into a dead adapter or
+    // with every DNS lookup pointed at it.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        plog::line(format!("PANIC: {info}"));
+        tunnel::remove_routes();
+        tunnel::dns_guard_off();
+        default_hook(info);
+    }));
     // An adb server left from an earlier run can be stuck on a dead USB link.
     std::thread::spawn(adb::kill_server);
     let options = eframe::NativeOptions {

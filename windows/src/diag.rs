@@ -90,6 +90,16 @@ pub fn run(snap: Snapshot) -> Result<PathBuf, String> {
     cmd(&mut r, "netsh interface ipv4 show interfaces", adb::run_program("netsh", &["interface", "ipv4", "show", "interfaces"], SHORT));
     cmd(&mut r, "route print -4", adb::run_program("route", &["print", "-4"], SHORT));
     cmd(&mut r, "netsh interface ipv4 show dnsservers", adb::run_program("netsh", &["interface", "ipv4", "show", "dnsservers"], SHORT));
+    cmd(&mut r, "route print -6", adb::run_program("route", &["print", "-6"], SHORT));
+    cmd(
+        &mut r,
+        "NRPT rules (DNS leak guard)",
+        adb::run_program(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", "Get-DnsClientNrptRule | Format-List Namespace,NameServers,Comment"],
+            Duration::from_secs(20),
+        ),
+    );
     cmd(&mut r, "ipconfig /all", adb::run_program("ipconfig", &["/all"], SHORT));
 
     section(&mut r, "PolNet log (this run, newest last)");

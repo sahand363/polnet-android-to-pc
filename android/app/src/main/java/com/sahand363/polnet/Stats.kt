@@ -23,7 +23,8 @@ object Stats {
         "connections=${connections.get()} threads=${Thread.activeCount()} " +
         "udpgw=${udpgwStreams.get()}/${udpSessions.get()} " +
         "up=${up.get() / 1024}KB down=${down.get() / 1024}KB " +
-        "connectFails=${connectFails.get()} refused=${refused.get()} idleClosed=${idleClosed.get()}"
+        "connectFails=${connectFails.get()} refused=${refused.get()} idleClosed=${idleClosed.get()} " +
+        "dns=${PhoneDns.answered.get()}/${PhoneDns.failed.get()}fail"
 }
 
 /**

@@ -16,8 +16,25 @@ PC apps ─▶ Wintun "PolNet" ─▶ tun2proxy (SOCKS5 + udpgw)
 Android's built-in USB tethering and hotspot are NAT'd in the kernel and
 **skip the VPN**. PolNet works like PdaNet: the phone app opens every
 connection itself. Those are ordinary app sockets, so Android sends them
-through whatever VPN is active. DNS is resolved on the phone too (virtual
-DNS), so names never leak or get filtered locally.
+through whatever VPN is active. DNS is answered by the phone's own resolver
+(through its VPN), and while connected Windows is told to send every lookup
+into the tunnel only (an NRPT rule), so names never leak to the local network.
+
+## Leak protection
+
+- **DNS:** while connected, an NRPT rule for `.` sends all of Windows' lookups
+  to the tunnel (10.0.0.1). Without it Windows also asks the Wi-Fi/Ethernet
+  DNS server at the same time. The rule is removed on Disconnect or when the
+  window closes; if PolNet was killed, the next start removes it. It can be
+  checked with `Get-DnsClientNrptRule` in PowerShell (comment `PolNet`).
+- **IPv6:** routed into the tunnel too (`::/0` on the PolNet adapter), so it
+  can't go around the phone.
+- **Reconnects:** when only the phone side needs fixing (adb reset, phone
+  replugged, phone app restarted), the tunnel stays up, so traffic waits in it
+  instead of going out over Wi-Fi/Ethernet. Disconnect gives the PC its own
+  network back.
+- **LAN mode:** hotspot / Wi-Fi clients can't reach services on the phone
+  itself (127.0.0.1).
 
 ## Use it
 
@@ -81,8 +98,10 @@ Local builds:
 
 ## Known limits (v0.1)
 
-- IPv4 only. IPv6 isn't routed into the tunnel; virtual DNS answers A
-  records, so apps use IPv4.
+- IPv6 works only if the phone's VPN carries IPv6; otherwise apps fall back
+  to IPv4.
+- A VPN client running on the PC on top of PolNet (for example X1's TUN mode)
+  also gets its DNS answered through the phone while the DNS guard is on.
 - ping (ICMP) doesn't work through the tunnel, by design: everything is
   sockets on the phone.
 - Some phones need their OEM USB driver on Windows (Samsung, Xiaomi…) before

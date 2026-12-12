@@ -28,6 +28,13 @@ const TUN_GATEWAY: &str = "10.0.0.1";
 pub const TUN_IP: [u8; 4] = [10, 0, 0, 33];
 pub const TUN_GATEWAY_IP: [u8; 4] = [10, 0, 0, 1];
 const DNS_SERVER: [u8; 4] = [1, 1, 1, 1];
+/// IPv6 address given to our adapter (a private ULA). With it and a ::/0
+/// route, IPv6 traffic goes into the tunnel too instead of leaking out of
+/// Wi-Fi/Ethernet. Because it is a private address, Windows still prefers
+/// IPv4 for normal sites.
+const TUN_IP6: &str = "fd50:6f6c::33/64";
+/// Marks our NRPT rule so we only ever remove our own.
+const NRPT_COMMENT: &str = "PolNet";
 
 /// Interface metric of our adapter. One real 0.0.0.0/0 route (not the 0/1 +
 /// 128/1 split) at a low metric: it beats Wi-Fi/Ethernet (metric 5+), while a
@@ -148,8 +155,26 @@ impl Tunnel {
                 return Err(format!("Routing setup failed: {e}"));
             }
         }
+        // IPv6: route it into the tunnel too, so it cannot bypass the phone.
+        // Best effort: an adapter without IPv6 just keeps IPv6 off.
+        let v6: [&[&str]; 3] = [
+            &["interface", "ipv6", "set", "interface", crate::ADAPTER, IF_METRIC, "forwarding=disabled"],
+            &["interface", "ipv6", "add", "address", crate::ADAPTER, TUN_IP6, "store=active"],
+            &["interface", "ipv6", "add", "route", "::/0", crate::ADAPTER, "metric=1", "store=active"],
+        ];
+        let mut v6_ok = true;
+        for step in v6 {
+            if let Err(e) = netsh(step) {
+                let l = e.to_lowercase();
+                if !(l.contains("already exists") || l.contains("object exists")) {
+                    crate::plog::line(format!("Tunnel: IPv6 step failed (netsh {}): {e}", step.join(" ")));
+                    v6_ok = false;
+                    break;
+                }
+            }
+        }
         let _ = hidden("ipconfig", &["/flushdns"]);
-        crate::plog::line("Tunnel: up (adapter, route and DNS set)");
+        crate::plog::line(format!("Tunnel: up (adapter, route and DNS set; IPv6 {})", if v6_ok { "routed into the tunnel" } else { "NOT routed" }));
         Ok(tunnel)
     }
 
@@ -213,6 +238,79 @@ pub fn remove_routes() {
         let _ = netsh(&["interface", "ipv4", "delete", "route", prefix, crate::ADAPTER, TUN_GATEWAY]);
         let _ = netsh(&["interface", "ipv4", "delete", "route", prefix, crate::ADAPTER]);
     }
+    let _ = netsh(&["interface", "ipv6", "delete", "route", "::/0", crate::ADAPTER]);
+}
+
+static DNS_GUARD: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// DNS leak guard. Windows normally asks EVERY network's DNS server at once
+/// (Wi-Fi/Ethernet too), so names leak to the local network even with the
+/// tunnel up. An NRPT rule for "." makes Windows send all lookups to the
+/// tunnel's DNS (10.0.0.1) only. It stays on while PolNet reconnects (no DNS
+/// at all beats leaking), and is removed on Disconnect / close.
+pub fn dns_guard_on() {
+    let mut on = DNS_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if *on {
+        return;
+    }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{c}' }} | Remove-DnsClientNrptRule -Force; \
+         Add-DnsClientNrptRule -Namespace '.' -NameServers '{gw}' -Comment '{c}' | Out-Null; \
+         Clear-DnsClientCache",
+        c = NRPT_COMMENT,
+        gw = TUN_GATEWAY
+    );
+    match powershell(&script) {
+        Ok(_) => {
+            *on = true;
+            crate::plog::line("DNS leak guard: on (all lookups go through the phone)");
+        }
+        Err(e) => crate::plog::line(format!("DNS leak guard: could not be turned on: {e}")),
+    }
+}
+
+/// Removes our NRPT rule (if any).
+pub fn dns_guard_off() {
+    let mut on = DNS_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let script = format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{c}' }} | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache",
+        c = NRPT_COMMENT
+    );
+    match powershell(&script) {
+        Ok(_) => {
+            if *on {
+                crate::plog::line("DNS leak guard: off");
+            }
+        }
+        Err(e) => crate::plog::line(format!("DNS leak guard: could not be removed: {e}")),
+    }
+    *on = false;
+}
+
+/// At startup: a run that was killed (End task / crash) can leave the NRPT
+/// rule behind, which would send every lookup to a dead 10.0.0.1 and leave the
+/// PC with no DNS. Cheap registry check first, PowerShell only if needed.
+pub fn dns_guard_cleanup_leftover() {
+    let found = crate::adb::run_program(
+        "reg",
+        &["query", r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig", "/s", "/f", NRPT_COMMENT, "/d"],
+        Duration::from_secs(5),
+    )
+    .map(|out| out.contains(NRPT_COMMENT))
+    .unwrap_or(false);
+    if found {
+        crate::plog::line("DNS leak guard: removing a rule left by an earlier run");
+        dns_guard_off();
+    }
+}
+
+fn powershell(script: &str) -> Result<String, String> {
+    crate::adb::run_program(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        Duration::from_secs(25),
+    )
 }
 
 fn netsh(args: &[&str]) -> Result<(), String> {
