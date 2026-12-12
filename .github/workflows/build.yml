@@ -28,11 +28,28 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
+      - name: Release keystore
+        env:
+          KS: ${{ secrets.POLNET_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/polnet-release.p12"
+            echo "POLNET_KEYSTORE=$RUNNER_TEMP/polnet-release.p12" >> "$GITHUB_ENV"
+            echo "Signing with the PolNet release key"
+          else
+            echo "::warning::POLNET_KEYSTORE_B64 secret not set: signing with the debug key (the phone app will need a reinstall on every build)"
+          fi
       - name: Build APK
         working-directory: android
+        env:
+          POLNET_KEYSTORE_PASSWORD: ${{ secrets.POLNET_KEYSTORE_PASSWORD }}
         run: gradle --no-daemon assembleRelease
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk PolNet.apk
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk PolNet.apk
+          rm -f "$RUNNER_TEMP/polnet-release.p12"
+          # Shows which key signed it (CN=PolNet = release key, CN=Android Debug = debug key).
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)/apksigner" verify --print-certs PolNet.apk | head -n 3 || true
       - uses: actions/upload-artifact@v4
         with:
           name: apk
