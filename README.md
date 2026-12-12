@@ -96,6 +96,15 @@ Local builds:
   (from wintun.net) and `adb\adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll` next
   to the exe.
 
+## Signing the phone app
+
+CI signs the APK with a fixed release key from two repository secrets,
+`POLNET_KEYSTORE_B64` (the PKCS12 keystore, base64) and
+`POLNET_KEYSTORE_PASSWORD` (alias `polnet`). With the same key on every build
+the Windows app updates the phone app in place. Without the secrets CI falls
+back to the debug key and warns; then every update needs an uninstall, which
+the Windows app does by itself (the phone app's settings are lost).
+
 ## Known limits (v0.1)
 
 - IPv6 works only if the phone's VPN carries IPv6; otherwise apps fall back

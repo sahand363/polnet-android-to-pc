@@ -17,12 +17,31 @@ android {
         versionName = System.getenv("PB_VERSION")?.removePrefix("v") ?: "0.1.0-dev"
     }
 
+    // Release signing: CI writes the keystore from the POLNET_KEYSTORE_B64
+    // secret and points POLNET_KEYSTORE at it. Every build is then signed with
+    // the same key, so the Windows app can update the phone app in place.
+    // Without the secret (forks, local builds) it falls back to the debug key.
+    val releaseKeystore = System.getenv("POLNET_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storeType = "pkcs12"
+                storePassword = System.getenv("POLNET_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("POLNET_KEY_ALIAS") ?: "polnet"
+                keyPassword = System.getenv("POLNET_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so CI can produce an installable APK
-            // without secrets. Swap in a real keystore before publishing.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (releaseKeystore != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {
