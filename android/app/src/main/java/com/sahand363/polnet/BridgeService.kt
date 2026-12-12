@@ -61,7 +61,7 @@ class BridgeService : Service() {
 
         server?.stop()
         server = try {
-            SocksServer(PORT, lan).also { it.start() }
+            SocksServer(PORT, lan, ::isUplinkClient).also { it.start() }
         } catch (e: Exception) {
             L.e("could not open port $PORT", e)
             null
@@ -95,6 +95,40 @@ class BridgeService : Service() {
                 }
             } catch (_: InterruptedException) {}
         }, "stats-log").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * True when [addr] is inside a subnet of a network the phone itself uses
+     * (Wi-Fi it joined, mobile data, ...). Hotspot and USB-tethering clients
+     * are on downstream interfaces, which are not among the phone's own
+     * networks, so they pass. Cached for a few seconds.
+     */
+    @Volatile private var uplinkCache: Pair<Long, List<android.net.LinkAddress>>? = null
+
+    private fun isUplinkClient(addr: java.net.InetAddress): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val links = uplinkCache?.takeIf { now - it.first < 5_000 }?.second ?: try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            @Suppress("DEPRECATION")
+            cm.allNetworks.flatMap { cm.getLinkProperties(it)?.linkAddresses ?: emptyList() }
+        } catch (e: Exception) {
+            L.w("cannot read the phone's networks: ${e.message}")
+            emptyList()
+        }.also { uplinkCache = now to it }
+        return links.any { inSubnet(addr, it.address, it.prefixLength) }
+    }
+
+    private fun inSubnet(a: java.net.InetAddress, net: java.net.InetAddress, prefix: Int): Boolean {
+        val x = a.address
+        val y = net.address
+        if (x.size != y.size || prefix <= 0) return false
+        // A /32 or /128 (VPN tun) only matches itself.
+        var bits = prefix.coerceAtMost(x.size * 8)
+        var i = 0
+        while (bits >= 8) { if (x[i] != y[i]) return false; i++; bits -= 8 }
+        if (bits == 0) return true
+        val mask = (0xFF shl (8 - bits)) and 0xFF
+        return (x[i].toInt() and mask) == (y[i].toInt() and mask)
     }
 
     private fun vpnActive(): Boolean = try {

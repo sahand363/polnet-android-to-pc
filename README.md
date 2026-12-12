@@ -33,8 +33,9 @@ into the tunnel only (an NRPT rule), so names never leak to the local network.
   replugged, phone app restarted), the tunnel stays up, so traffic waits in it
   instead of going out over Wi-Fi/Ethernet. Disconnect gives the PC its own
   network back.
-- **LAN mode:** hotspot / Wi-Fi clients can't reach services on the phone
-  itself (127.0.0.1).
+- **LAN mode:** only devices connected to the phone's hotspot (or USB
+  tethering) are served; devices on a Wi-Fi the phone itself joined (a café)
+  are refused. Clients can't reach services on the phone itself (127.0.0.1).
 
 ## Use it
 
@@ -59,7 +60,9 @@ Its routes go with it, and the PC's own network is never changed.
 
 In the phone app, turn on **Also share on Wi‑Fi / hotspot**. Any device on
 the phone's hotspot can then use it as a SOCKS5 proxy at
-`<phone IP>:18181`, and that traffic also goes through the VPN.
+`<phone IP>:18181`, and that traffic also goes through the VPN. The hotspot
+password is the gate: devices on a Wi-Fi network the phone has joined are
+refused, so turning this on in a café doesn't share your VPN with the café.
 
 ## When it's connected but nothing works
 

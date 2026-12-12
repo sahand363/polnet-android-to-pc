@@ -25,9 +25,17 @@ import kotlin.concurrent.thread
  * becomes a UDP gateway ([Udpgw]) so UDP works over a TCP-only link (adb forward).
  *
  * @param lan when true, also listen on all interfaces so devices on this
- *            phone's hotspot / Wi-Fi can use it as a SOCKS5 proxy.
+ *            phone's hotspot / USB tethering can use it as a SOCKS5 proxy.
+ * @param isUplinkClient tells whether an address belongs to a network the
+ *            phone itself is connected to (a café's Wi-Fi, mobile data).
+ *            Those clients are refused: only devices connected TO the phone
+ *            (its hotspot, whose password is the gate) may use the proxy.
  */
-class SocksServer(private val port: Int, private val lan: Boolean) {
+class SocksServer(
+    private val port: Int,
+    private val lan: Boolean,
+    private val isUplinkClient: (InetAddress) -> Boolean = { false },
+) {
 
     companion object {
         const val UDPGW_PORT = 7300
@@ -57,6 +65,13 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
                 val client = try { ss.accept() } catch (e: IOException) {
                     if (!ss.isClosed) L.e("accept failed, proxy stopped", e)
                     break
+                }
+                val from = client.inetAddress
+                if (lan && !from.isLoopbackAddress && isUplinkClient(from)) {
+                    Stats.refused.incrementAndGet()
+                    L.w("refused ${from.hostAddress}: it is on the network the phone is connected to, not on its hotspot")
+                    closeQuietly(client)
+                    continue
                 }
                 if (Stats.connections.get() >= MAX_CONNECTIONS) {
                     Stats.refused.incrementAndGet()
