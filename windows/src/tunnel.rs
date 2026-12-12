@@ -23,6 +23,10 @@ use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters};
 /// resolve to REAL addresses on the phone's VPN (no 198.18.x fake IPs, which
 /// broke apps such as X1 that resolve and pin a server address first).
 const TUN_GATEWAY: &str = "10.0.0.1";
+/// The adapter's own address (tproxy-config TUN_IPV4). The watchdog binds its
+/// checks to it so they are sure to go through the tunnel.
+pub const TUN_IP: [u8; 4] = [10, 0, 0, 33];
+pub const TUN_GATEWAY_IP: [u8; 4] = [10, 0, 0, 1];
 const DNS_SERVER: [u8; 4] = [1, 1, 1, 1];
 
 /// Interface metric of our adapter. One real 0.0.0.0/0 route (not the 0/1 +
@@ -49,6 +53,16 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn start(port: u16, udpgw_port: u16) -> Result<Tunnel, String> {
+        crate::plog::line("Tunnel: starting");
+        crate::plog::reset_sessions();
+        if adapter_present() {
+            // Left by the previous tunnel (its thread did not finish in time) or
+            // by a crashed run. Give Windows a moment to remove it.
+            crate::plog::line("Tunnel: an old PolNet adapter is still there, waiting for it to go");
+            if !wait_adapter_gone(Duration::from_secs(8)) {
+                crate::plog::line("Tunnel: old adapter still present after 8 s, continuing anyway");
+            }
+        }
         let proxy = ProxyParameters::try_from(format!("socks5://127.0.0.1:{port}").as_str())
             .map_err(|e| format!("bad proxy address: {e}"))?;
         let mut args = Args::default();
@@ -75,10 +89,12 @@ impl Tunnel {
                 }
             };
             let res = rt.block_on(tun2proxy::general_run_async(args, tun2proxy::DEFAULT_MTU, false, tok));
-            let _ = tx.send(match res {
-                Ok(_) => "stopped".into(),
+            let msg = match res {
+                Ok(n) => format!("stopped ({n} sessions handled)"),
                 Err(e) => e.to_string(),
-            });
+            };
+            crate::plog::line(format!("Tunnel: tun2proxy exited: {msg}"));
+            let _ = tx.send(msg);
         });
 
         let mut tunnel = Tunnel { token, thread: Some(thread), exited };
@@ -87,6 +103,7 @@ impl Tunnel {
         let mut ready = false;
         for _ in 0..60 {
             if let Ok(msg) = tunnel.exited.try_recv() {
+                crate::plog::line(format!("Tunnel: adapter creation failed: {msg}"));
                 tunnel.stop();
                 return Err(format!("Could not create the network adapter: {msg}. Is wintun.dll next to PolNet.exe?"));
             }
@@ -97,6 +114,7 @@ impl Tunnel {
             std::thread::sleep(Duration::from_millis(250));
         }
         if !ready {
+            crate::plog::line("Tunnel: adapter did not come up within 15 s");
             tunnel.stop();
             return Err("The network adapter did not come up.".into());
         }
@@ -125,11 +143,13 @@ impl Tunnel {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if let Err(e) = last {
+                crate::plog::line(format!("Tunnel: netsh {} failed: {e}", step.join(" ")));
                 tunnel.stop();
                 return Err(format!("Routing setup failed: {e}"));
             }
         }
         let _ = hidden("ipconfig", &["/flushdns"]);
+        crate::plog::line("Tunnel: up (adapter, route and DNS set)");
         Ok(tunnel)
     }
 
@@ -139,14 +159,22 @@ impl Tunnel {
     }
 
     pub fn stop(&mut self) {
+        let Some(t) = self.thread.take() else { return };
+        crate::plog::line("Tunnel: stopping");
         remove_routes();
         self.token.cancel();
-        if let Some(t) = self.thread.take() {
-            // tun2proxy force-exits within ~2 s; don't hang the UI longer.
-            let deadline = std::time::Instant::now() + Duration::from_secs(4);
-            while !t.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        // tun2proxy force-exits within ~2 s; don't hang the UI much longer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !t.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !t.is_finished() {
+            crate::plog::line("Tunnel: tun2proxy did not stop within 6 s (adapter may linger)");
+        }
+        if !wait_adapter_gone(Duration::from_secs(5)) {
+            crate::plog::line("Tunnel: PolNet adapter still present 5 s after stop");
+        } else {
+            crate::plog::line("Tunnel: stopped, adapter removed");
         }
         let _ = hidden("ipconfig", &["/flushdns"]);
     }
@@ -155,6 +183,26 @@ impl Tunnel {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// True while a network interface named PolNet exists.
+pub fn adapter_present() -> bool {
+    crate::adb::run_program("netsh", &["interface", "ipv4", "show", "interfaces"], Duration::from_secs(5))
+        .map(|out| out.lines().any(|l| l.trim_end().ends_with(crate::ADAPTER) && l.split_whitespace().last() == Some(crate::ADAPTER)))
+        .unwrap_or(false)
+}
+
+fn wait_adapter_gone(max: Duration) -> bool {
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        if !adapter_present() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 

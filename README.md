@@ -44,6 +44,17 @@ In the phone app, turn on **Also share on Wi‑Fi / hotspot**. Any device on
 the phone's hotspot can then use it as a SOCKS5 proxy at
 `<phone IP>:18181`, and that traffic also goes through the VPN.
 
+## When it's connected but nothing works
+
+PolNet keeps a log, `PolNet.log`, next to `PolNet.exe` (the previous run's is `PolNet.old.log`). While it's connected, the Windows app tests two paths every ~20 s:
+
+- **phone path**: straight to the phone app through adb. Proves adb, the phone app and the phone's VPN.
+- **tunnel path**: DNS and HTTP through the PolNet adapter, the way PC apps go. Proves the PC side too.
+
+If the phone path works but the tunnel path doesn't, it rebuilds the tunnel. If both fail, it wakes the phone and reconnects with a fresh adb server. If tun2proxy says it hit its session limit (stuck connections piled up), it reconnects at once. Every check and every adb command goes in the log.
+
+When something is stuck, press **Diagnose** before closing anything. It saves `polnet-diag-<date>-<time>.txt` next to the exe with the checks, adb and route state, the phone app's own log (`adb logcat -s PolNet`) and the recent PolNet log, and opens the folder.
+
 ## What's inside
 
 | Part | Tech |

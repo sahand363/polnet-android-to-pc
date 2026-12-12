@@ -2,6 +2,7 @@
 //! public IP / country the internet sees.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
@@ -25,6 +26,8 @@ pub struct App {
     last_rx: u64,
     up_rate: f64,
     down_rate: f64,
+    /// Diagnose progress / result line; None until it is first used.
+    diag: Arc<Mutex<Option<String>>>,
 }
 
 impl App {
@@ -40,6 +43,7 @@ impl App {
             last_rx: RX.load(Ordering::Relaxed),
             up_rate: 0.0,
             down_rate: 0.0,
+            diag: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -181,6 +185,31 @@ impl eframe::App for App {
                                     ui.label(RichText::new(ip_text).size(13.5).color(TEXT));
                                 });
                             });
+                    }
+
+                    // ---- troubleshooting ----
+                    ui.add_space(22.0);
+                    let diag_msg = self.diag.lock().unwrap().clone();
+                    let collecting = diag_msg.as_deref().map(|m| m.starts_with("Collecting")).unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        let w = 230.0;
+                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                        let diag_btn = ui.add_enabled(
+                            !collecting,
+                            egui::Button::new(RichText::new("Diagnose").size(12.0).color(MUTED)).fill(CARD).corner_radius(8.0),
+                        );
+                        if diag_btn.on_hover_text("Saves a report of what is wrong right now. Use it while the problem is happening.").clicked() {
+                            self.ctl.diagnose(self.diag.clone());
+                        }
+                        ui.add_space(8.0);
+                        let log_btn = ui.add(egui::Button::new(RichText::new("Open log").size(12.0).color(MUTED)).fill(CARD).corner_radius(8.0));
+                        if log_btn.clicked() {
+                            crate::diag::reveal(&crate::plog::path());
+                        }
+                    });
+                    if let Some(m) = diag_msg {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(m).size(11.0).color(MUTED));
                     }
                 });
             });

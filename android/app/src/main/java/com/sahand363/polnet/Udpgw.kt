@@ -37,9 +37,12 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
                 handle(frame)
             }
         } catch (_: IOException) {
+        } catch (e: Exception) {
+            L.e("udpgw stream failed", e)
         } finally {
-            sessions.values.forEach { it.socket.close() }
-            sessions.clear()
+            for (k in sessions.keys.toList()) {
+                sessions.remove(k)?.let { it.socket.close(); Stats.udpSessions.decrementAndGet() }
+            }
         }
     }
 
@@ -51,7 +54,10 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
         val id = ((idHi.toInt() and 0xff) shl 8) or (idLo.toInt() and 0xff)
 
         if (flags and 0x01 != 0) { send(byteArrayOf(0x01, idHi, idLo)); return }
-        if (flags and 0x04 != 0) { sessions.remove(id)?.socket?.close(); return }
+        if (flags and 0x04 != 0) {
+            sessions.remove(id)?.let { it.socket.close(); Stats.udpSessions.decrementAndGet() }
+            return
+        }
         if (flags and 0x02 == 0) return
 
         var i = 3
@@ -67,6 +73,7 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
                 else -> return
             }
         } catch (e: Exception) {
+            L.w("udpgw: bad or unresolvable address: ${e.javaClass.simpleName} ${e.message}")
             sendError(idHi, idLo); return
         }
         if (i + 2 > p.size) return
@@ -76,7 +83,7 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
 
         var s = sessions[id]
         if (s == null || s.dst != dst) {
-            s?.socket?.close()
+            if (s != null) { s.socket.close() } else { Stats.udpSessions.incrementAndGet() }
             val ds = DatagramSocket()
             ds.soTimeout = 60_000
             s = Session(id, ds, dst)
@@ -87,6 +94,7 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
             s.socket.send(DatagramPacket(p, i, p.size - i, dst))
             Stats.up.addAndGet((p.size - i).toLong())
         } catch (e: IOException) {
+            L.w("udpgw: send to $dst failed: ${e.message}")
             sendError(idHi, idLo)
         }
     }
@@ -114,7 +122,7 @@ class Udpgw(private val inp: DataInputStream, private val out: OutputStream) {
             } catch (_: IOException) {
                 // idle timeout or closed
             } finally {
-                sessions.remove(s.id, s)
+                if (sessions.remove(s.id, s)) Stats.udpSessions.decrementAndGet()
                 s.socket.close()
             }
         }

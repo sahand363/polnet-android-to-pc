@@ -2788,18 +2788,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "polnet"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "log",
- "tokio",
- "tun2proxy",
- "winres",
-]
-
-[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2873,6 +2861,20 @@ dependencies = [
  "pin-project-lite",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "polnet"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "log",
+ "socket2",
+ "tokio",
+ "tun2proxy",
+ "winres",
 ]
 
 [[package]]

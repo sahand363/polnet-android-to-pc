@@ -14,6 +14,8 @@ path = "src/main.rs"
 eframe = "0.32"
 egui = "0.32"
 log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
 # tun2proxy: Wintun adapter + userspace TCP/IP stack -> SOCKS5. Virtual DNS
 # (names are resolved on the phone, through its VPN) and udpgw (UDP over the

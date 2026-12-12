@@ -46,6 +46,7 @@ class BridgeService : Service() {
 
     private var server: SocksServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var statsThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -55,12 +56,14 @@ class BridgeService : Service() {
         // permission in the manifest) without one: then use the saved choice.
         val lan = if (intent?.hasExtra(EXTRA_LAN) == true) intent.getBooleanExtra(EXTRA_LAN, false)
             else getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.PREF_LAN, false)
+        L.i("service start (lan=$lan, by ${if (intent?.hasExtra(EXTRA_LAN) == true) "app" else "adb/system"}, was running=$running) " + Stats.summary())
         goForeground(lan)
 
         server?.stop()
         server = try {
             SocksServer(PORT, lan).also { it.start() }
         } catch (e: Exception) {
+            L.e("could not open port $PORT", e)
             null
         }
         if (server == null) {
@@ -69,6 +72,7 @@ class BridgeService : Service() {
         }
         lanEnabled = lan
         running = true
+        startStatsLog()
 
         if (wakeLock == null) {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -80,7 +84,26 @@ class BridgeService : Service() {
         return START_STICKY
     }
 
+    /** A line of counters every 30 s while running, for Diagnose. */
+    private fun startStatsLog() {
+        if (statsThread?.isAlive == true) return
+        statsThread = Thread({
+            try {
+                while (running) {
+                    Thread.sleep(30_000)
+                    if (running) L.i("stats vpn=${vpnActive()} " + Stats.summary())
+                }
+            } catch (_: InterruptedException) {}
+        }, "stats-log").apply { isDaemon = true; start() }
+    }
+
+    private fun vpnActive(): Boolean = try {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+    } catch (_: Exception) { false }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
+        L.i("task removed, scheduling restart")
         // Some phones stop the service when the app is swiped from Recents.
         // Ask to be started again a moment later.
         try {
@@ -95,6 +118,9 @@ class BridgeService : Service() {
     }
 
     override fun onDestroy() {
+        L.i("service stop " + Stats.summary())
+        statsThread?.interrupt()
+        statsThread = null
         server?.stop()
         server = null
         wakeLock?.let { if (it.isHeld) it.release() }

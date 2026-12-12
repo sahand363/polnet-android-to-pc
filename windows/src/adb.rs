@@ -45,9 +45,34 @@ fn run(args: &[&str]) -> Result<String, String> {
 }
 
 /// Runs adb, killing it if it hangs (a wedged USB link can make adb block
-/// forever, which used to freeze the whole connect flow).
-fn run_timeout(args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut cmd = Command::new(adb_path());
+/// forever, which used to freeze the whole connect flow). Every call is
+/// logged with how long it took, except quick successful `devices` polls,
+/// which the watchdog makes every 2 s.
+pub fn run_timeout(args: &[&str], timeout: Duration) -> Result<String, String> {
+    let start = Instant::now();
+    let res = run_program(&adb_path().to_string_lossy(), args, timeout)
+        .map_err(|e| if e.starts_with("spawn:") { format!("Could not run adb ({e}). Keep the adb folder next to PolNet.exe.") } else { e });
+    let ms = start.elapsed().as_millis();
+    let quiet_poll = args.contains(&"devices") && res.is_ok() && ms < 3000;
+    if !quiet_poll {
+        let what = args.join(" ");
+        match &res {
+            Ok(_) => crate::plog::line(format!("adb {what} -> ok ({ms} ms)")),
+            Err(e) => crate::plog::line(format!("adb {what} -> FAILED ({ms} ms): {}", one_line(e))),
+        }
+    }
+    res
+}
+
+fn one_line(s: &str) -> String {
+    let s = s.replace(['\r', '\n'], " ");
+    if s.len() > 300 { format!("{}…", &s[..s.floor_char_boundary(300)]) } else { s }
+}
+
+/// Runs any program without a console window, with a time limit. Returns
+/// stdout on success, stdout+stderr on failure.
+pub fn run_program(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -55,9 +80,7 @@ fn run_timeout(args: &[&str], timeout: Duration) -> Result<String, String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not run adb ({e}). Keep the adb folder next to PolNet.exe."))?;
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
     let mut so = child.stdout.take();
     let mut se = child.stderr.take();
     let t_out = std::thread::spawn(move || {
@@ -82,9 +105,9 @@ fn run_timeout(args: &[&str], timeout: Duration) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("adb {} timed out", args.first().copied().unwrap_or("")));
+                return Err(format!("{} timed out after {} s", args.first().copied().unwrap_or(program), timeout.as_secs()));
             }
-            Err(e) => return Err(format!("adb: {e}")),
+            Err(e) => return Err(format!("{program}: {e}")),
         }
     };
     // `adb start-server` can leave a daemon holding the pipes; don't wait on it.
@@ -109,6 +132,7 @@ fn join_quick(t: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
 /// re-plugging the cable does by hand. Also clears a stale adb.exe left over
 /// from an earlier PolNet run (closing the app does not stop it).
 pub fn reset() {
+    crate::plog::line("Resetting the USB link (adb reconnect + restart adb server)");
     let _ = run_timeout(&["reconnect"], Duration::from_secs(8));
     let _ = run_timeout(&["reconnect", "offline"], Duration::from_secs(8));
     std::thread::sleep(Duration::from_secs(2));
@@ -122,7 +146,14 @@ pub fn kill_server() {
     let _ = run_timeout(&["kill-server"], Duration::from_secs(5));
 }
 
-fn run_on(serial: &str, args: &[&str]) -> Result<String, String> {
+/// Like run_on, with its own time limit (Diagnose uses short ones).
+pub fn run_on_timeout(serial: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut all = vec!["-s", serial];
+    all.extend_from_slice(args);
+    run_timeout(&all, timeout)
+}
+
+pub fn run_on(serial: &str, args: &[&str]) -> Result<String, String> {
     let mut all = vec!["-s", serial];
     all.extend_from_slice(args);
     run(&all)

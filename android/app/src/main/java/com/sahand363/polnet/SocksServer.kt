@@ -44,11 +44,22 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
         val bindAddr = if (lan) InetAddress.getByName("0.0.0.0") else InetAddress.getByName("127.0.0.1")
         ss.bind(InetSocketAddress(bindAddr, port), 256)
         server = ss
+        L.i("listening on ${bindAddr.hostAddress}:$port")
         thread(name = "socks-accept", isDaemon = true) {
             while (!ss.isClosed) {
-                val client = try { ss.accept() } catch (e: IOException) { break }
-                thread(name = "socks-conn", isDaemon = true) { handle(client) }
+                val client = try { ss.accept() } catch (e: IOException) {
+                    if (!ss.isClosed) L.e("accept failed, proxy stopped", e)
+                    break
+                }
+                try {
+                    thread(name = "socks-conn", isDaemon = true) { handle(client) }
+                } catch (e: Throwable) {
+                    // OutOfMemoryError "pthread_create failed": too many connections.
+                    L.e("cannot start a thread for a new connection (${Stats.summary()})", e)
+                    closeQuietly(client)
+                }
             }
+            L.i("accept loop ended")
         }
     }
 
@@ -96,7 +107,12 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
             if (port == UDPGW_PORT && host == "127.0.0.1") {
                 reply(out, 0)
                 client.soTimeout = 0
-                Udpgw(inp, out).run()
+                Stats.udpgwStreams.incrementAndGet()
+                L.i("udpgw stream opened")
+                try { Udpgw(inp, out).run() } finally {
+                    Stats.udpgwStreams.decrementAndGet()
+                    L.i("udpgw stream closed")
+                }
                 return
             }
 
@@ -105,15 +121,24 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
             try {
                 r.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
             } catch (e: UnknownHostException) {
+                Stats.connectFails.incrementAndGet()
+                L.w("DNS failed for $host")
                 reply(out, 4); return
             } catch (e: IOException) {
+                Stats.connectFails.incrementAndGet()
+                L.w("connect $host:$port failed: ${e.javaClass.simpleName} ${e.message}")
                 reply(out, 5); return
             }
             r.tcpNoDelay = true
             reply(out, 0)
             client.soTimeout = 0
             relay(client, inp, r)
-        } catch (_: Exception) {
+        } catch (e: java.io.EOFException) {
+            // client went away mid-handshake: normal
+        } catch (e: SocketTimeoutException) {
+            L.w("client sent nothing for 30 s")
+        } catch (e: Exception) {
+            L.w("connection error: ${e.javaClass.simpleName} ${e.message}")
         } finally {
             closeQuietly(remote)
             closeQuietly(client)
@@ -176,6 +201,8 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
         try {
             r.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
         } catch (e: IOException) {
+            Stats.connectFails.incrementAndGet()
+            L.w("HTTP proxy: connect $host:$port failed: ${e.javaClass.simpleName} ${e.message}")
             closeQuietly(r)
             httpError(out, 502, "Bad Gateway")
             return null
@@ -244,7 +271,10 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
                 val n = try {
                     from.read(buf)
                 } catch (_: SocketTimeoutException) {
-                    if (System.currentTimeMillis() - last.get() > IDLE_MS) break
+                    if (System.currentTimeMillis() - last.get() > IDLE_MS) {
+                        Stats.idleClosed.incrementAndGet()
+                        break
+                    }
                     continue
                 }
                 if (n < 0) break
