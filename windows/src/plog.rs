@@ -159,6 +159,13 @@ impl log::Log for Logger {
                 return;
             }
         }
+        // A TCP session that fails after "Beginning" logs an error and no
+        // "Ending"; count it as ended so the open-session estimate stays right.
+        if record.level() == log::Level::Error && msg.starts_with('#') && msg.contains(" TCP ") && msg.contains(" error ") {
+            if SESSIONS.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                SESSIONS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if msg.contains("Too many sessions") {
             SESSIONS_DROPPED.fetch_add(1, Ordering::Relaxed);
         }

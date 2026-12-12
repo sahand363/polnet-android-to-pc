@@ -266,7 +266,12 @@ pub fn forward(serial: &str, port: u16) -> Result<(), String> {
     run_on(serial, &["forward", &spec, &spec]).map(|_| ())
 }
 
-pub fn remove_forward(port: u16) {
+/// Removes our port forward. With more than one device attached adb needs
+/// to be told which one, or it refuses ("more than one device/emulator").
+pub fn remove_forward(serial: Option<&str>, port: u16) {
     let spec = format!("tcp:{port}");
-    let _ = run(&["forward", "--remove", &spec]);
+    let _ = match serial {
+        Some(sn) => run(&["-s", sn, "forward", "--remove", &spec]),
+        None => run(&["forward", "--remove", &spec]),
+    };
 }

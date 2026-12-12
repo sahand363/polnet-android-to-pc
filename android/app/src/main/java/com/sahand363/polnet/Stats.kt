@@ -11,6 +11,8 @@ object Stats {
     val connections = AtomicInteger()
     /** Outgoing connections the phone could not open (DNS failure, refused, timeout). */
     val connectFails = AtomicLong()
+    /** Connections refused because too many were already open. */
+    val refused = AtomicLong()
     /** Connections closed because nothing moved for 5 minutes. */
     val idleClosed = AtomicLong()
     /** Open UDP gateway streams and UDP sessions inside them. */
@@ -21,7 +23,7 @@ object Stats {
         "connections=${connections.get()} threads=${Thread.activeCount()} " +
         "udpgw=${udpgwStreams.get()}/${udpSessions.get()} " +
         "up=${up.get() / 1024}KB down=${down.get() / 1024}KB " +
-        "connectFails=${connectFails.get()} idleClosed=${idleClosed.get()}"
+        "connectFails=${connectFails.get()} refused=${refused.get()} idleClosed=${idleClosed.get()}"
 }
 
 /**

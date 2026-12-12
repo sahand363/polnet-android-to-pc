@@ -137,7 +137,8 @@ impl Controller {
                 if let Some(mut t) = tunnel.lock().unwrap().take() {
                     t.stop();
                 }
-                adb::remove_forward(PHONE_PORT);
+                let sn = state.lock().unwrap().serial.clone();
+                adb::remove_forward(sn.as_deref(), PHONE_PORT);
                 if !alive(&generation) {
                     return;
                 }
@@ -178,7 +179,8 @@ impl Controller {
             if let Some(mut t) = tunnel.lock().unwrap().take() {
                 t.stop();
             }
-            adb::remove_forward(PHONE_PORT);
+            let sn = state.lock().unwrap().serial.clone();
+            adb::remove_forward(sn.as_deref(), PHONE_PORT);
             let mut s = state.lock().unwrap();
             s.phase = Phase::Idle;
             s.public_ip = None;
@@ -224,7 +226,8 @@ impl Controller {
         if let Some(mut t) = self.tunnel.lock().unwrap().take() {
             t.stop();
         }
-        adb::remove_forward(PHONE_PORT);
+        let sn = self.state.lock().unwrap().serial.clone();
+        adb::remove_forward(sn.as_deref(), PHONE_PORT);
     }
 }
 
@@ -319,6 +322,7 @@ fn watchdog(
     let mut tick: u32 = 0;
     let mut phone_fails = 0;
     let mut tunnel_fails = 0;
+    let mut offline_fails = 0;
     let dropped_seen = plog::SESSIONS_DROPPED.load(Ordering::Relaxed);
     let mut last_tx = TX.load(Ordering::Relaxed);
     let mut last_rx = RX.load(Ordering::Relaxed);
@@ -370,13 +374,13 @@ fn watchdog(
         }
         misses = 0;
 
-        let failing = phone_fails > 0 || tunnel_fails > 0;
+        let failing = phone_fails > 0 || tunnel_fails > 0 || offline_fails > 0;
         let every = if failing { 3 } else { 10 };
         if tick % every == 0 {
             // Both tests at once: each can take several seconds when broken.
             let phone_t = std::thread::spawn(phone_internet);
             let tun = tunnel_check();
-            let phone = phone_t.join().unwrap_or_else(|_| Err("check crashed".into()));
+            let phone = phone_t.join().unwrap_or_else(|_| Err(crate::checks::PhoneErr { msg: "check crashed".into(), phone_offline: false }));
             let (tx, rx) = (TX.load(Ordering::Relaxed), RX.load(Ordering::Relaxed));
             let report = format!(
                 "Check: phone path {}; tunnel path {}; traffic +{} KB up +{} KB down; sessions ~{} open, {} since start",
@@ -407,9 +411,11 @@ fn watchdog(
                     }
                     phone_fails = 0;
                     tunnel_fails = 0;
+                    offline_fails = 0;
                 }
                 (true, false) => {
                     phone_fails = 0;
+                    offline_fails = 0;
                     tunnel_fails += 1;
                     plog::line(format!("{report} -> PC side failing ({tunnel_fails})"));
                     if tunnel_fails == 1 {
@@ -419,8 +425,27 @@ fn watchdog(
                         return lost("The PC side of the connection stopped working. Rebuilding it.", false);
                     }
                 }
+                (false, false) if phone.as_ref().err().map(|e| e.phone_offline).unwrap_or(false) => {
+                    // The phone app answers but the phone itself has no way
+                    // out (its VPN dropped or is reconnecting). Rebuilding the
+                    // tunnel or restarting adb would only get in the way: say
+                    // so and keep checking until the phone is back online.
+                    tunnel_fails = 0;
+                    phone_fails = 0;
+                    offline_fails += 1;
+                    plog::line(format!("{report} -> the phone itself has no internet ({offline_fails}), waiting"));
+                    if offline_fails == 1 {
+                        set(state, Phase::Retrying("Your phone has no internet right now. Check the VPN on the phone.\nWaiting for it to come back…".into()));
+                    }
+                    if offline_fails == 3 {
+                        // A sleeping phone can hold its VPN down: wake it once.
+                        adb::wake(serial);
+                        adb::keep_alive(serial);
+                    }
+                }
                 (false, false) => {
                     tunnel_fails = 0;
+                    offline_fails = 0;
                     phone_fails += 1;
                     plog::line(format!("{report} -> phone side failing ({phone_fails})"));
                     if phone_fails == 2 {

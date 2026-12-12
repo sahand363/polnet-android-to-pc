@@ -32,6 +32,13 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
     companion object {
         const val UDPGW_PORT = 7300
         private const val CONNECT_TIMEOUT_MS = 10_000
+        /**
+         * Each connection costs two threads. When the phone's VPN drops, the PC
+         * keeps retrying and hundreds of connections pile up waiting on the
+         * 10 s connect timeout; past this many, new ones are refused at once
+         * so the phone (and the VPN app) doesn't run out of memory.
+         */
+        private const val MAX_CONNECTIONS = 400
         private const val POLL_MS = 30_000
         private const val IDLE_MS = 5 * 60_000L
     }
@@ -50,6 +57,12 @@ class SocksServer(private val port: Int, private val lan: Boolean) {
                 val client = try { ss.accept() } catch (e: IOException) {
                     if (!ss.isClosed) L.e("accept failed, proxy stopped", e)
                     break
+                }
+                if (Stats.connections.get() >= MAX_CONNECTIONS) {
+                    Stats.refused.incrementAndGet()
+                    L.w("too many open connections (${Stats.connections.get()}), refusing a new one")
+                    closeQuietly(client)
+                    continue
                 }
                 try {
                     thread(name = "socks-conn", isDaemon = true) { handle(client) }

@@ -32,30 +32,54 @@ pub fn phone_proxy_ok() -> bool {
     s.read_exact(&mut buf).is_ok() && buf == [5, 0]
 }
 
+/// Why the phone-path check failed.
+pub struct PhoneErr {
+    pub msg: String,
+    /// True when the phone app answered (so adb and the app are fine) but
+    /// could not reach the internet itself: the phone's VPN or connection is
+    /// down. Restarting adb or the tunnel does not help then.
+    pub phone_offline: bool,
+}
+
+impl std::fmt::Display for PhoneErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
 /// Phone path, end to end: through the phone proxy (and so the phone's VPN),
 /// fetch Google's connectivity-check page and expect "204".
-pub fn phone_internet() -> Result<u128, String> {
+pub fn phone_internet() -> Result<u128, PhoneErr> {
+    let link = |msg: String| PhoneErr { msg, phone_offline: false };
+    let offline = |msg: String| PhoneErr { msg, phone_offline: true };
     let start = Instant::now();
     let addr = SocketAddr::from(([127, 0, 0, 1], PHONE_PORT));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| format!("connect to phone port: {e}"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| link(format!("connect to phone port: {e}")))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let host = CHECK_HOST.as_bytes();
     let mut req = vec![5, 1, 0, 5, 1, 0, 3, host.len() as u8];
     req.extend_from_slice(host);
     req.extend_from_slice(&80u16.to_be_bytes());
-    s.write_all(&req).map_err(|e| format!("write: {e}"))?;
+    s.write_all(&req).map_err(|e| link(format!("write: {e}")))?;
     let mut greet = [0u8; 2];
-    s.read_exact(&mut greet).map_err(|e| format!("no SOCKS greeting: {e}"))?;
+    s.read_exact(&mut greet).map_err(|e| link(format!("no SOCKS greeting: {e}")))?;
     if greet != [5, 0] {
-        return Err(format!("bad SOCKS greeting {greet:?}"));
+        return Err(link(format!("bad SOCKS greeting {greet:?}")));
     }
+    // From here on the phone app is clearly alive; a failure is the phone's
+    // own way out (VPN / mobile data / Wi-Fi).
     let mut rep = [0u8; 10];
-    s.read_exact(&mut rep).map_err(|e| format!("no SOCKS reply: {e}"))?;
+    s.read_exact(&mut rep).map_err(|e| offline(format!("phone could not open a connection out ({e})")))?;
     if rep[1] != 0 {
-        return Err(format!("phone could not reach {CHECK_HOST} (SOCKS code {})", rep[1]));
+        let why = match rep[1] {
+            4 => "host not found: no DNS on the phone",
+            5 => "connection refused or failed",
+            _ => "failed",
+        };
+        return Err(offline(format!("phone could not reach {CHECK_HOST}: {why} (SOCKS code {})", rep[1])));
     }
-    http_204(&mut s)?;
+    http_204(&mut s).map_err(offline)?;
     Ok(start.elapsed().as_millis())
 }
 

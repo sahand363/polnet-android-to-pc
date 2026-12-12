@@ -51,7 +51,7 @@ PolNet keeps a log, `PolNet.log`, next to `PolNet.exe` (the previous run's is `P
 - **phone path**: straight to the phone app through adb. Proves adb, the phone app and the phone's VPN.
 - **tunnel path**: DNS and HTTP through the PolNet adapter, the way PC apps go. Proves the PC side too.
 
-If the phone path works but the tunnel path doesn't, it rebuilds the tunnel. If both fail, it wakes the phone and reconnects with a fresh adb server. If tun2proxy says it hit its session limit (stuck connections piled up), it reconnects at once. Every check and every adb command goes in the log.
+If the phone path works but the tunnel path doesn't, it rebuilds the tunnel. If the phone app answers but the phone itself can't get online (its VPN dropped), it says so and waits, without touching adb or the tunnel. If the phone app doesn't answer properly, it wakes the phone and reconnects with a fresh adb server. If tun2proxy says it hit its session limit (stuck connections piled up), it reconnects at once. Every check and every adb command goes in the log.
 
 When something is stuck, press **Diagnose** before closing anything. It saves `polnet-diag-<date>-<time>.txt` next to the exe with the checks, adb and route state, the phone app's own log (`adb logcat -s PolNet`) and the recent PolNet log, and opens the folder.
 
