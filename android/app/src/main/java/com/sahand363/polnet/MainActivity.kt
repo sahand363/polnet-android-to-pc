@@ -13,6 +13,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -48,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var buttonSub: TextView
     private lateinit var vpnLine: TextView
     private lateinit var statsLine: TextView
+    private lateinit var graph: TrafficGraph
     private lateinit var lanSwitch: Switch
     private lateinit var lanHint: TextView
 
@@ -162,6 +166,10 @@ class MainActivity : Activity() {
         root.addView(vpnLine)
         statsLine = text(13f, MUTED).apply { setPadding(0, dp(10), 0, 0) }
         root.addView(statsLine)
+        graph = TrafficGraph(this)
+        root.addView(graph, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(84)
+        ).apply { topMargin = dp(12) })
 
         // Wi-Fi / hotspot card
         val card = LinearLayout(this).apply {
@@ -224,9 +232,15 @@ class MainActivity : Activity() {
         val down = Stats.down.get()
         if (lastTick > 0 && now > lastTick) {
             val dt = (now - lastTick) / 1000.0
-            statsLine.text = if (on)
-                "↓ ${rate((down - lastDown) / dt)}   ↑ ${rate((up - lastUp) / dt)}   ·   ${Stats.connections.get()} connections"
-            else "Not sharing"
+            val downBps = if (on) (down - lastDown) / dt else 0.0
+            val upBps = if (on) (up - lastUp) / dt else 0.0
+            statsLine.text = if (on) SpannableStringBuilder().apply {
+                colored("↓ ${rate(downBps)}", TrafficGraph.DOWN)
+                append("   ")
+                colored("↑ ${rate(upBps)}", TrafficGraph.UP)
+                append("   ·   ${Stats.connections.get()} connections")
+            } else "Not sharing"
+            graph.push(downBps, upBps)
         }
         lastUp = up; lastDown = down; lastTick = now
 
@@ -253,6 +267,12 @@ class MainActivity : Activity() {
             .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
             ?.hostAddress
     } catch (_: Exception) { null }
+
+    private fun SpannableStringBuilder.colored(t: String, color: Int) {
+        val start = length
+        append(t)
+        setSpan(ForegroundColorSpan(color), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
 
     private fun rate(bps: Double): String = when {
         bps >= 1_048_576 -> String.format("%.1f MB/s", bps / 1_048_576)

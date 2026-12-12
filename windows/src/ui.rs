@@ -1,11 +1,12 @@
 //! Minimal dark UI: one big round button, a status line, live speed and the
 //! public IP / country the internet sees.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
+use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2};
 
 use crate::controller::{Controller, Phase};
 use crate::tunnel::{RX, TX};
@@ -18,6 +19,11 @@ const ACCENT: Color32 = Color32::from_rgb(52, 211, 153); // connected (green)
 const WORK: Color32 = Color32::from_rgb(96, 165, 250); // working (blue)
 const IDLE: Color32 = Color32::from_rgb(70, 74, 86);
 const ERROR: Color32 = Color32::from_rgb(248, 113, 113);
+/// Traffic graph colours: download green, upload red.
+const DOWN: Color32 = ACCENT;
+const UP: Color32 = ERROR;
+/// Seconds of history in the traffic graph.
+const HISTORY: usize = 60;
 
 pub struct App {
     ctl: Controller,
@@ -26,6 +32,8 @@ pub struct App {
     last_rx: u64,
     up_rate: f64,
     down_rate: f64,
+    /// Last [HISTORY] seconds as (download, upload) bytes per second.
+    history: VecDeque<(f64, f64)>,
     /// Diagnose progress / result line; None until it is first used.
     diag: Arc<Mutex<Option<String>>>,
 }
@@ -43,6 +51,7 @@ impl App {
             last_rx: RX.load(Ordering::Relaxed),
             up_rate: 0.0,
             down_rate: 0.0,
+            history: VecDeque::with_capacity(HISTORY),
             diag: Arc::new(Mutex::new(None)),
         }
     }
@@ -58,6 +67,10 @@ impl App {
         // light smoothing so the numbers don't jump around
         self.up_rate = self.up_rate * 0.4 + up * 0.6;
         self.down_rate = self.down_rate * 0.4 + down * 0.6;
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((down, up));
         self.last_tx = tx;
         self.last_rx = rx;
         self.last_sample = Instant::now();
@@ -77,6 +90,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(24.0))
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new("PolNet").size(20.0).strong().color(TEXT));
@@ -170,9 +184,11 @@ impl eframe::App for App {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.columns(2, |cols| {
-                                    stat(&mut cols[0], "↓ Download", &rate(self.down_rate));
-                                    stat(&mut cols[1], "↑ Upload", &rate(self.up_rate));
+                                    stat(&mut cols[0], "↓ Download", &rate(self.down_rate), DOWN);
+                                    stat(&mut cols[1], "↑ Upload", &rate(self.up_rate), UP);
                                 });
+                                ui.add_space(8.0);
+                                traffic_graph(ui, &self.history);
                                 ui.add_space(10.0);
                                 ui.separator();
                                 ui.add_space(6.0);
@@ -212,6 +228,7 @@ impl eframe::App for App {
                         ui.label(RichText::new(m).size(11.0).color(MUTED));
                     }
                 });
+                });
             });
 
         // keep animations and rates live
@@ -224,11 +241,45 @@ impl eframe::App for App {
     }
 }
 
-fn stat(ui: &mut egui::Ui, title: &str, value: &str) {
+fn stat(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).size(11.0).color(MUTED));
+        ui.label(RichText::new(title).size(11.0).color(color));
         ui.label(RichText::new(value).size(17.0).strong().color(TEXT));
     });
+}
+
+/// Last minute of traffic: download and upload lines with the area under
+/// each filled, scaled to the busiest second (at least 16 KB/s).
+fn traffic_graph(ui: &mut egui::Ui, hist: &VecDeque<(f64, f64)>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let top = rect.top() + 14.0;
+    for k in 1..4 {
+        let y = top + (rect.bottom() - top) * k as f32 / 4.0;
+        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0_f32, Color32::from_white_alpha(10)));
+    }
+    let max = hist.iter().map(|&(d, u)| d.max(u)).fold(16.0 * 1024.0, f64::max);
+    p.text(rect.left_top(), Align2::LEFT_TOP, format!("max {}", rate(max)), FontId::proportional(9.5), MUTED);
+    if hist.len() < 2 {
+        return;
+    }
+    let step = rect.width() / (HISTORY - 1) as f32;
+    let n = hist.len();
+    let x_of = |i: usize| rect.right() - (n - 1 - i) as f32 * step;
+    let y_of = |v: f64| rect.bottom() - (v / max) as f32 * (rect.bottom() - top);
+    for (pick, color) in [(0usize, DOWN), (1, UP)] {
+        let pts: Vec<Pos2> = hist
+            .iter()
+            .enumerate()
+            .map(|(i, &(d, u))| pos2(x_of(i), y_of(if pick == 0 { d } else { u })))
+            .collect();
+        // Area under the line, one convex quad per second (clockwise on screen).
+        for w in pts.windows(2) {
+            let quad = vec![w[0], w[1], pos2(w[1].x, rect.bottom()), pos2(w[0].x, rect.bottom())];
+            p.add(Shape::convex_polygon(quad, color.gamma_multiply(0.16), Stroke::NONE));
+        }
+        p.add(Shape::line(pts, Stroke::new(1.6_f32, color)));
+    }
 }
 
 fn rate(bps: f64) -> String {
