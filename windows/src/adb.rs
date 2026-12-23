@@ -275,3 +275,52 @@ pub fn remove_forward(serial: Option<&str>, port: u16) {
         None => run(&["forward", "--remove", &spec]),
     };
 }
+
+static LAST_USB_RESTART: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// What re-plugging the cable does, in software: asks Windows to restart the
+/// phone's USB device (and any USB device stuck in an error state, such as
+/// "Unknown USB Device (Device Descriptor Request Failed)", which is what a
+/// phone left plugged in through a shutdown often turns into). Needs admin
+/// rights, which PolNet has. At most once every 90 s. Returns false when it
+/// was skipped for that reason.
+pub fn usb_restart() -> bool {
+    {
+        let mut last = LAST_USB_RESTART.lock().unwrap_or_else(|e| e.into_inner());
+        if last.map(|t| t.elapsed() < Duration::from_secs(90)).unwrap_or(false) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    crate::plog::line("USB: restarting the phone's USB device (like re-plugging the cable)");
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$ids = @()
+$phones = Get-PnpDevice -PresentOnly | Where-Object {
+  $_.Class -eq 'AndroidUsbDeviceClass' -or $_.Class -eq 'WPD' -or $_.FriendlyName -match 'ADB|Android'
+}
+foreach ($d in $phones) {
+  $p = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Parent).Data
+  if ($p -like 'USB\VID_*') { $ids += $p } elseif ($d.InstanceId -like 'USB\VID_*') { $ids += $d.InstanceId }
+}
+$stuck = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\*' -and $_.Status -eq 'Error' }
+foreach ($d in $stuck) { $ids += $d.InstanceId }
+$ids = $ids | Sort-Object -Unique
+foreach ($i in $ids) {
+  pnputil /restart-device "$i" | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Disable-PnpDevice -InstanceId $i -Confirm:$false
+    Start-Sleep -Milliseconds 800
+    Enable-PnpDevice -InstanceId $i -Confirm:$false
+  }
+  Write-Output "restarted $i"
+}
+pnputil /scan-devices | Out-Null
+if ($ids.Count -eq 0) { Write-Output 'no phone USB device found to restart (rescanned USB)' }
+"#;
+    match run_program("powershell", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], Duration::from_secs(60)) {
+        Ok(out) => crate::plog::line(format!("USB: {}", one_line(out.trim()))),
+        Err(e) => crate::plog::line(format!("USB: restart failed: {}", one_line(&e))),
+    }
+    true
+}

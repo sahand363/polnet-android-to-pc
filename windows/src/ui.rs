@@ -1,15 +1,28 @@
-//! Minimal dark UI: one big round button, a status line, live speed and the
-//! public IP / country the internet sees.
+//! Minimal dark UI: one big round button, a status line, live speed, data
+//! used and the public IP / country the internet sees. Also a mini mode (a
+//! small strip with status, speed and data used) and a Log screen that shows
+//! the log with Copy and Save-to-Desktop buttons.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2};
+use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2, ViewportCommand};
 
 use crate::controller::{Controller, Phase};
 use crate::tunnel::{RX, TX};
+use crate::usage::{self, Usage};
+use crate::winstate::{self, Geom};
+
+/// Lines of the log shown on the Log screen (Copy and Save take all of it).
+const LOG_VIEW_LINES: usize = 3000;
+
+#[derive(PartialEq)]
+enum Screen {
+    Main,
+    Log,
+}
 
 const BG: Color32 = Color32::from_rgb(14, 15, 19);
 const CARD: Color32 = Color32::from_rgb(24, 26, 32);
@@ -36,10 +49,23 @@ pub struct App {
     history: VecDeque<(f64, f64)>,
     /// Diagnose progress / result line; None until it is first used.
     diag: Arc<Mutex<Option<String>>>,
+    usage: Usage,
+    /// Window place and size, saved when they change.
+    geom: Geom,
+    saved_geom: Geom,
+    last_geom_save: Instant,
+    /// Size changes are ignored for a moment after switching mini mode, until
+    /// the window has taken its new size.
+    switched_at: Instant,
+    screen: Screen,
+    /// Log screen: the whole log, the part shown, and a status line.
+    log_full: String,
+    log_view: String,
+    log_msg: Option<String>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, geom: Geom) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
         visuals.window_fill = BG;
@@ -53,6 +79,15 @@ impl App {
             down_rate: 0.0,
             history: VecDeque::with_capacity(HISTORY),
             diag: Arc::new(Mutex::new(None)),
+            usage: Usage::load(),
+            geom,
+            saved_geom: geom,
+            last_geom_save: Instant::now(),
+            switched_at: Instant::now(),
+            screen: Screen::Main,
+            log_full: String::new(),
+            log_view: String::new(),
+            log_msg: None,
         }
     }
 
@@ -62,8 +97,12 @@ impl App {
             return;
         }
         let (tx, rx) = (TX.load(Ordering::Relaxed), RX.load(Ordering::Relaxed));
-        let up = tx.saturating_sub(self.last_tx) as f64 / dt;
-        let down = rx.saturating_sub(self.last_rx) as f64 / dt;
+        // A rebuilt tunnel starts its counters from zero again.
+        let d_up = if tx >= self.last_tx { tx - self.last_tx } else { tx };
+        let d_down = if rx >= self.last_rx { rx - self.last_rx } else { rx };
+        self.usage.add(d_up + d_down);
+        let up = d_up as f64 / dt;
+        let down = d_down as f64 / dt;
         // light smoothing so the numbers don't jump around
         self.up_rate = self.up_rate * 0.4 + up * 0.6;
         self.down_rate = self.down_rate * 0.4 + down * 0.6;
@@ -77,9 +116,183 @@ impl App {
     }
 }
 
+impl App {
+    /// Notes the window's place and size (only for a normal, visible window)
+    /// and saves them a moment after they change.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (outer, inner, minimized, maximized, fullscreen, ppp) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.outer_rect,
+                v.inner_rect,
+                v.minimized.unwrap_or(false),
+                v.maximized.unwrap_or(false),
+                v.fullscreen.unwrap_or(false),
+                i.pixels_per_point,
+            )
+        });
+        if !(minimized || maximized || fullscreen) {
+            if let Some(o) = outer {
+                // Windows parks minimised windows at -32000.
+                if o.min.x > -10000.0 && o.min.y > -10000.0 {
+                    self.geom.x = o.min.x;
+                    self.geom.y = o.min.y;
+                    self.geom.ppp = ppp;
+                }
+            }
+            if let Some(r) = inner {
+                let settled = self.switched_at.elapsed().as_millis() > 800;
+                if settled && r.width() >= winstate::MIN_SIZE[0] && r.height() >= winstate::MIN_SIZE[1] {
+                    if self.geom.mini {
+                        self.geom.mw = r.width();
+                        self.geom.mh = r.height();
+                    } else if r.width() >= 300.0 && r.height() >= 300.0 {
+                        self.geom.w = r.width();
+                        self.geom.h = r.height();
+                    }
+                }
+            }
+        }
+        if self.geom != self.saved_geom && self.last_geom_save.elapsed().as_secs_f32() > 1.5 {
+            winstate::save(&self.geom);
+            self.saved_geom = self.geom;
+            self.last_geom_save = Instant::now();
+        }
+    }
+
+    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        if self.geom.mini == on {
+            return;
+        }
+        self.geom.mini = on;
+        self.switched_at = Instant::now();
+        let [w, h] = self.geom.size();
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+        winstate::save(&self.geom);
+        self.saved_geom = self.geom;
+    }
+
+    fn open_log(&mut self, ctx: &egui::Context) {
+        self.set_mini(ctx, false);
+        self.reload_log();
+        self.log_msg = None;
+        self.screen = Screen::Log;
+    }
+
+    fn reload_log(&mut self) {
+        self.log_full = crate::plog::read_all();
+        let lines: Vec<&str> = self.log_full.lines().collect();
+        let from = lines.len().saturating_sub(LOG_VIEW_LINES);
+        let mut view = String::new();
+        if from > 0 {
+            view.push_str(&format!("(showing the last {LOG_VIEW_LINES} lines; Copy and Save take all {} lines)\n", lines.len()));
+        }
+        view.push_str(&lines[from..].join("\n"));
+        self.log_view = view;
+    }
+
+    fn log_screen(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.add(small_button("< Back")).clicked() {
+                self.screen = Screen::Main;
+            }
+            ui.label(RichText::new("Log").size(16.0).strong().color(TEXT));
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(small_button("Copy all")).on_hover_text("Copies the whole log, ready to paste anywhere").clicked() {
+                ctx.copy_text(self.log_full.clone());
+                self.log_msg = Some("Copied. Paste it with Ctrl+V.".into());
+            }
+            if ui.add(small_button("Save to Desktop")).clicked() {
+                let file = crate::plog::desktop()
+                    .join(format!("PolNet-log-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                let text = self.log_full.replace("\r\n", "\n").replace('\n', "\r\n");
+                self.log_msg = Some(match std::fs::write(&file, text) {
+                    Ok(()) => {
+                        crate::diag::reveal(&file);
+                        format!("Saved {}", file.display())
+                    }
+                    Err(e) => format!("Could not save {}: {e}", file.display()),
+                });
+            }
+            if ui.add(small_button("Refresh")).clicked() {
+                self.reload_log();
+            }
+            if ui.add(small_button("Open folder")).clicked() {
+                crate::diag::reveal(&crate::plog::path());
+            }
+        });
+        ui.add_space(4.0);
+        // Selectable, so the full path can be copied too.
+        ui.label(RichText::new(crate::plog::path().display().to_string()).size(10.5).color(MUTED));
+        if let Some(m) = &self.log_msg {
+            ui.label(RichText::new(m).size(11.0).color(ACCENT));
+        }
+        ui.add_space(6.0);
+        egui::Frame::new().fill(CARD).corner_radius(8.0).inner_margin(6.0).show(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                let mut text: &str = &self.log_view;
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .frame(false),
+                );
+            });
+        });
+    }
+
+    fn mini_screen(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, phase: &Phase) {
+        let (color, label) = match phase {
+            Phase::Idle | Phase::Error(_) => (IDLE, "Not connected"),
+            Phase::Working(_) => (WORK, "Working…"),
+            Phase::Connected => (ACCENT, "Connected"),
+            Phase::Retrying(_) => (WORK, "Retrying…"),
+        };
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 5.0, color);
+            ui.label(RichText::new(label).size(13.0).strong().color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(small_button("Full")).on_hover_text("Full size").clicked() {
+                    self.set_mini(ctx, false);
+                }
+                let (txt, enabled) = match phase {
+                    Phase::Idle | Phase::Error(_) => ("Connect", true),
+                    Phase::Connected | Phase::Retrying(_) => ("Stop", true),
+                    Phase::Working(_) => ("…", false),
+                };
+                if ui.add_enabled(enabled, small_button(txt)).clicked() {
+                    match phase {
+                        Phase::Idle | Phase::Error(_) => self.ctl.connect(),
+                        _ => self.ctl.disconnect(),
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("↓ {}", rate(self.down_rate))).size(14.0).strong().color(DOWN));
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("↑ {}", rate(self.up_rate))).size(14.0).strong().color(UP));
+        });
+        ui.label(
+            RichText::new(format!("Today {}  ·  session {}", usage::size(self.usage.today), usage::size(self.usage.session)))
+                .size(11.5)
+                .color(MUTED),
+        );
+    }
+}
+
+fn small_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).size(12.0).color(MUTED)).fill(CARD).corner_radius(8.0)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sample_rates();
+        self.track_window(ctx);
         let phase = self.ctl.phase();
         let (phone, ip, phone_ver) = {
             let s = self.ctl.state.lock().unwrap();
@@ -87,9 +300,35 @@ impl eframe::App for App {
         };
         let t = ctx.input(|i| i.time) as f32;
 
+        if self.geom.mini || self.screen == Screen::Log {
+            let margin = if self.geom.mini { 10.0 } else { 16.0 };
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(margin)).show(ctx, |ui| {
+                if self.geom.mini {
+                    self.mini_screen(ctx, ui, &phase);
+                } else {
+                    self.log_screen(ctx, ui);
+                }
+            });
+            let busy = !matches!(phase, Phase::Idle | Phase::Error(_));
+            ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 500 } else { 1000 }));
+            return;
+        }
+
+        let mut go_mini = false;
+        let mut go_log = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(24.0))
             .show(ctx, |ui| {
+                // Mini mode, top right.
+                let corner = ui.max_rect().right_top() + vec2(0.0, -8.0);
+                let mini_rect = egui::Rect::from_min_size(corner - vec2(44.0, 0.0), vec2(44.0, 24.0));
+                if ui
+                    .put(mini_rect, small_button("Mini"))
+                    .on_hover_text("Mini mode: a small window with status, speed and data used")
+                    .clicked()
+                {
+                    go_mini = true;
+                }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
@@ -203,8 +442,21 @@ impl eframe::App for App {
                             });
                     }
 
+                    // ---- data used ----
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Data used  ·  session {}  ·  today {}  ·  total {}",
+                            usage::size(self.usage.session),
+                            usage::size(self.usage.today),
+                            usage::size(self.usage.total)
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+
                     // ---- troubleshooting ----
-                    ui.add_space(22.0);
+                    ui.add_space(18.0);
                     let diag_msg = self.diag.lock().unwrap().clone();
                     let collecting = diag_msg.as_deref().map(|m| m.starts_with("Collecting")).unwrap_or(false);
                     ui.horizontal(|ui| {
@@ -218,9 +470,9 @@ impl eframe::App for App {
                             self.ctl.diagnose(self.diag.clone());
                         }
                         ui.add_space(8.0);
-                        let log_btn = ui.add(egui::Button::new(RichText::new("Open log").size(12.0).color(MUTED)).fill(CARD).corner_radius(8.0));
-                        if log_btn.clicked() {
-                            crate::diag::reveal(&crate::plog::path());
+                        let log_btn = ui.add(egui::Button::new(RichText::new("Log").size(12.0).color(MUTED)).fill(CARD).corner_radius(8.0));
+                        if log_btn.on_hover_text("Shows the log, with Copy and Save to Desktop").clicked() {
+                            go_log = true;
                         }
                     });
                     if let Some(m) = diag_msg {
@@ -231,12 +483,21 @@ impl eframe::App for App {
                 });
             });
 
+        if go_mini {
+            self.set_mini(ctx, true);
+        }
+        if go_log {
+            self.open_log(ctx);
+        }
+
         // keep animations and rates live
         let busy = !matches!(phase, Phase::Idle | Phase::Error(_));
         ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 33 } else { 500 }));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        winstate::save(&self.geom);
+        self.usage.save();
         self.ctl.shutdown();
     }
 }

@@ -8,6 +8,8 @@ mod ipinfo;
 mod plog;
 mod tunnel;
 mod ui;
+mod usage;
+mod winstate;
 
 /// TCP port the phone app listens on (127.0.0.1 on the phone), forwarded
 /// over USB with `adb forward`.
@@ -43,12 +45,19 @@ fn main() -> eframe::Result<()> {
     }));
     // An adb server left from an earlier run can be stuck on a dead USB link.
     std::thread::spawn(adb::kill_server);
+    let geom = winstate::load();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(format!("PolNet {VERSION}"))
+        .with_inner_size(geom.size())
+        .with_min_inner_size(winstate::MIN_SIZE);
+    if geom.has_pos() {
+        viewport = viewport.with_position([geom.x, geom.y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!("PolNet {VERSION}"))
-            .with_inner_size([360.0, 620.0])
-            .with_min_inner_size([320.0, 480.0]),
+        viewport,
+        // PolNet keeps the window's place itself (winstate.rs).
+        persist_window: false,
         ..Default::default()
     };
-    eframe::run_native("PolNet", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))
+    eframe::run_native("PolNet", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, geom)))))
 }

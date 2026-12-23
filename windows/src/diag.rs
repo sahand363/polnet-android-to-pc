@@ -1,5 +1,5 @@
 //! Diagnose: one text file with everything needed to see why a connection
-//! is stuck, written next to PolNet.exe (polnet-diag-YYYYMMDD-HHMMSS.txt).
+//! is stuck, saved on the Desktop (polnet-diag-YYYYMMDD-HHMMSS.txt).
 //! Run it while the problem is happening, before closing anything.
 
 use std::fmt::Write as _;
@@ -109,7 +109,7 @@ pub fn run(snap: Snapshot) -> Result<PathBuf, String> {
     r.push_str(&plog::session_tail_text());
     r.push_str("\r\n");
 
-    let file = plog::dir().join(format!("polnet-diag-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let file = plog::desktop().join(format!("polnet-diag-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let text = r.replace("\r\n", "\n").replace('\n', "\r\n");
     std::fs::write(&file, text).map_err(|e| format!("could not write {}: {e}", file.display()))?;
     plog::line(format!("Diagnose: saved {}", file.display()));

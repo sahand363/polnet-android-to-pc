@@ -223,7 +223,7 @@ impl Controller {
             let msg = match crate::diag::run(snap) {
                 Ok(path) => {
                     crate::diag::reveal(&path);
-                    format!("Saved {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+                    format!("Saved {}", path.display())
                 }
                 Err(e) => format!("Diagnose failed: {e}"),
             };
@@ -249,19 +249,7 @@ fn set(state: &Arc<Mutex<State>>, phase: Phase) {
 }
 
 fn connect_flow(state: &Arc<Mutex<State>>, tunnel: &Arc<Mutex<Option<Tunnel>>>) -> Result<String, String> {
-    let serial = match adb::find_device()? {
-        DeviceState::Ready(s) => s,
-        DeviceState::Unauthorized => {
-            return Err("Tap \"Allow\" on the USB debugging prompt on your phone, then connect again.".into())
-        }
-        DeviceState::Offline => {
-            adb::reset();
-            return Err("The USB link to the phone was stuck. Reset it, trying again.".into());
-        }
-        DeviceState::None => {
-            return Err("No phone found. Plug it in with USB and turn on USB debugging (Developer options).".into())
-        }
-    };
+    let serial = find_phone(state)?;
     let model = adb::model(&serial);
     plog::line(format!("Phone: {model} ({serial})"));
     {
@@ -331,6 +319,46 @@ fn connect_flow(state: &Arc<Mutex<State>>, tunnel: &Arc<Mutex<Option<Tunnel>>>) 
     }
     crate::tunnel::dns_guard_on();
     Ok(serial)
+}
+
+const NO_PHONE: &str = "No phone found. Plug it in with USB and turn on USB debugging (Developer options).";
+
+/// Finds the phone, recovering the USB link on the way when it isn't seen:
+/// first a fresh adb server, then (what re-plugging the cable does) a restart
+/// of the phone's USB device in Windows. A phone left plugged in while the PC
+/// was shut down often needs that.
+fn find_phone(state: &Arc<Mutex<State>>) -> Result<String, String> {
+    for step in 0..3 {
+        match adb::find_device()? {
+            DeviceState::Ready(s) => return Ok(s),
+            DeviceState::Unauthorized => {
+                return Err("Tap \"Allow\" on the USB debugging prompt on your phone, then connect again.".into())
+            }
+            DeviceState::Offline | DeviceState::None => {}
+        }
+        match step {
+            0 => {
+                set(state, Phase::Working("Phone not seen yet, restarting adb…".into()));
+                adb::reset();
+            }
+            1 => {
+                set(state, Phase::Working("Restarting the phone's USB connection…".into()));
+                if !adb::usb_restart() {
+                    break;
+                }
+                // Windows needs a few seconds to bring the phone back.
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Ok(DeviceState::Ready(s)) = adb::find_device() {
+                        return Ok(s);
+                    }
+                }
+                adb::reset();
+            }
+            _ => {}
+        }
+    }
+    Err(NO_PHONE.into())
 }
 
 /// Watches a live connection. Returns None when the user disconnected or

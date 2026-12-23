@@ -1,5 +1,7 @@
-//! PolNet's log: PolNet.log next to the exe (the previous run's log is kept
-//! as PolNet.old.log), plus an in-memory tail that Diagnose puts in its report.
+//! PolNet's log: PolNet.log in %LOCALAPPDATA%\PolNet (the previous run's log
+//! is kept as PolNet.old.log), plus an in-memory tail that Diagnose puts in
+//! its report. The app's Log screen shows the file, copies it, or saves it to
+//! the Desktop, so nobody has to go looking for the folder.
 //!
 //! tun2proxy's own messages come through the `log` crate. Its warnings and
 //! errors go to the file (rate-limited, a dead link can produce thousands);
@@ -33,11 +35,66 @@ static SESSION_TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// (window start, lines written in it, lines suppressed in it)
 static RATE: Mutex<Option<(Instant, u32, u32)>> = Mutex::new(None);
 
+/// PolNet's data folder: %LOCALAPPDATA%\PolNet (log, window position, data
+/// usage). Always writable, unlike the exe's folder, which may sit in
+/// Program Files or in a temporary folder when run straight from the zip.
+/// Falls back to the exe's folder.
 pub fn dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let d = PathBuf::from(base).join("PolNet");
+            if std::fs::create_dir_all(&d).is_ok() {
+                return d;
+            }
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    })
+    .clone()
+}
+
+pub fn old_path() -> PathBuf {
+    dir().join("PolNet.old.log")
+}
+
+/// The user's Desktop (follows OneDrive / a moved Desktop folder), or the
+/// data folder if it can't be found.
+pub fn desktop() -> PathBuf {
+    if let Ok(out) = crate::adb::run_program(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+        std::time::Duration::from_secs(10),
+    ) {
+        let p = PathBuf::from(out.trim());
+        if !out.trim().is_empty() && p.is_dir() {
+            return p;
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let p = PathBuf::from(home).join("Desktop");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    dir()
+}
+
+/// Previous run's log, then this run's, as one text (for the Log screen).
+pub fn read_all() -> String {
+    let mut s = String::new();
+    if let Ok(old) = std::fs::read(old_path()) {
+        s.push_str("==================== previous run (PolNet.old.log) ====================\r\n");
+        s.push_str(&String::from_utf8_lossy(&old));
+        s.push_str("\r\n==================== this run (PolNet.log) ====================\r\n");
+    }
+    match std::fs::read(path()) {
+        Ok(cur) => s.push_str(&String::from_utf8_lossy(&cur)),
+        Err(_) => s.push_str(&tail_text()),
+    }
+    s
 }
 
 pub fn path() -> PathBuf {
@@ -53,7 +110,7 @@ pub fn init() {
     let p = path();
     if let Ok(meta) = std::fs::metadata(&p) {
         if meta.len() > 0 {
-            let _ = std::fs::rename(&p, dir().join("PolNet.old.log"));
+            let _ = std::fs::rename(&p, old_path());
         }
     }
     if let Ok(f) = OpenOptions::new().create(true).append(true).open(&p) {
@@ -74,7 +131,7 @@ pub fn line(msg: impl AsRef<str>) {
             // Keep it from growing without bound over days of use.
             if file.metadata().map(|m| m.len() > MAX_FILE).unwrap_or(false) {
                 *f = None;
-                let _ = std::fs::rename(path(), dir().join("PolNet.old.log"));
+                let _ = std::fs::rename(path(), old_path());
                 *f = OpenOptions::new().create(true).append(true).open(path()).ok();
             }
         }
