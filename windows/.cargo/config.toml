@@ -1,0 +1,7 @@
+# Link the Visual C++ runtime into PolNet.exe, so it runs on a fresh Windows
+# without the "VCRUNTIME140.dll was not found" error (no VC++ Redistributable needed).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
