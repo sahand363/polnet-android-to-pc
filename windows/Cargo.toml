@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 # persistence: remembers the window position and size between runs
 # (%APPDATA%\PolNet\data\app.ron), pulled back on screen if a monitor is gone.
-eframe = { version = "0.32", features = ["persistence"] }
+eframe = { version = "0.32", features = ["persistence", "wgpu"] }
 egui = "0.32"
 log = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
